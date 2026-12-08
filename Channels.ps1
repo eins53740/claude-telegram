@@ -43,7 +43,10 @@ param(
     [string]$Value,
     [int]$Tail = 40,
     [switch]$Follow,
-    [switch]$Mcp
+    [switch]$Mcp,
+    # stop/restart: kill only the claude session + poller and leave the supervisor tab alive, so it
+    # respawns claude itself in ~2 s (no new tab, no dead tab with "exit code 0xffffffff").
+    [switch]$SessionOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -181,6 +184,32 @@ function Get-TabFragment([object]$bot) {
     return "new-tab --title $title pwsh -NoExit -NoProfile -ExecutionPolicy Bypass -File $watch -Name $($bot.name)"
 }
 
+function Get-AncestorPids {
+    $seen = @{}; $cur = $PID
+    while ($cur -gt 0 -and -not $seen.ContainsKey($cur)) {
+        $seen[$cur] = $true
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$cur" -ErrorAction SilentlyContinue
+        $cur = if ($p) { [int]$p.ParentProcessId } else { 0 }
+    }
+    $seen
+}
+
+# Every kill is logged with its caller, so a bot that "crashed" can be traced to whoever stopped it.
+function Stop-BotProcess([int]$processId, [string]$what, [object]$bot, [hashtable]$protect) {
+    $logDir = Join-Path $StateRoot "$($bot.name)\logs"
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $audit = Join-Path $logDir 'stop-audit.log'
+    $parent = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue).ParentProcessId
+    if ($protect.ContainsKey($processId)) {
+        Write-Host "refusing to stop $what pid $processId ($($bot.name)): it is running this command" -ForegroundColor Red
+        Add-Content -Path $audit -Value ("{0:yyyy-MM-dd HH:mm:ss}  REFUSED {1} pid {2} (caller of this command); action={3}" -f (Get-Date), $what, $processId, $Action)
+        return
+    }
+    Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+    Write-Host "stopped $what pid $processId ($($bot.name))" -ForegroundColor Yellow
+    Add-Content -Path $audit -Value ("{0:yyyy-MM-dd HH:mm:ss}  stopped {1} pid {2}; action={3} callerPid={4} callerParent={5}" -f (Get-Date), $what, $processId, $Action, $PID, $parent)
+}
+
 switch ($Action) {
 
     { $_ -in 'doctor','status' } {
@@ -219,9 +248,7 @@ switch ($Action) {
             $sinceMin = if (Test-Path $statusFile) { ((Get-Date) - [datetime](Get-Content $statusFile -Raw | ConvertFrom-Json).updatedAt).TotalMinutes } else { 0 }
             $lastMin  = if ($stamps.PSObject.Properties[$b.name]) { ((Get-Date) - [datetime]$stamps.($b.name)).TotalMinutes } else { [double]::MaxValue }
             if ($sinceMin -ge $DeadGraceMin -and $lastMin -ge $RetryGapMin) {
-                & $PSCommandPath stop -Name $b.name | Out-Null
-                Start-Sleep 2
-                & $PSCommandPath start -Name $b.name | Out-Null
+                & $PSCommandPath stop -Name $b.name -SessionOnly | Out-Null
                 $stamps | Add-Member -NotePropertyName $b.name -NotePropertyValue (Get-Date).ToString('o') -Force
                 $healed += "$($b.name) (poller missing $([int]$sinceMin) min)"
             }
@@ -270,26 +297,34 @@ switch ($Action) {
         foreach ($b in $targets) {
             $stateDir = Join-Path $StateRoot $b.name
             $pidFile = Join-Path $stateDir 'bot.pid'
+            $protect = Get-AncestorPids
             if (Test-Path $pidFile) {
                 $p = [int]((Get-Content $pidFile -Raw).Trim())
-                if (Test-PidAlive $p) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue; Write-Host "stopped poller pid $p ($($b.name))" -ForegroundColor Yellow }
+                if (Test-PidAlive $p) { Stop-BotProcess $p 'poller' $b $protect }
             }
-            # supervisors run Watch-Channel.ps1 -Name <b>; stop those pwsh too
-            Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" |
-                Where-Object { $_.CommandLine -match "Watch-Channel.ps1.*-Name\s+'?$($b.name)\b" } |
-                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host "stopped supervisor pid $($_.ProcessId) ($($b.name))" -ForegroundColor Yellow }
-            # killing the supervisor orphans its claude session; match it by the bot's own system prompt path
+            # supervisors run Watch-Channel.ps1 -Name <b>; killing one takes its tab down, so -SessionOnly leaves it
+            if (-not $SessionOnly) {
+                Get-CimInstance Win32_Process -Filter "Name='pwsh.exe' OR Name='powershell.exe'" |
+                    Where-Object { $_.CommandLine -match "Watch-Channel.ps1.*-Name\s+'?$($b.name)\b" } |
+                    ForEach-Object { Stop-BotProcess $_.ProcessId 'supervisor' $b $protect }
+            }
+            # match the claude session by the bot's own system prompt path
             Get-CimInstance Win32_Process -Filter "Name='claude.exe'" |
                 Where-Object { $_.CommandLine -like "*$($b.profileDir)\SYSTEM_PROMPT.md*" } |
-                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; Write-Host "stopped claude session pid $($_.ProcessId) ($($b.name))" -ForegroundColor Yellow }
+                ForEach-Object { Stop-BotProcess $_.ProcessId 'claude session' $b $protect }
         }
     }
 
     'restart' {
         if (-not $Name) { throw "restart needs -Name" }
-        & $PSCommandPath stop -Name $Name
-        Start-Sleep 2
-        & $PSCommandPath start -Name $Name
+        if (Test-SupervisorRunning $Name) {
+            # supervisor alive: killing claude is enough, it respawns it (and the tab survives)
+            & $PSCommandPath stop -Name $Name -SessionOnly
+        } else {
+            & $PSCommandPath stop -Name $Name
+            Start-Sleep 2
+            & $PSCommandPath start -Name $Name
+        }
     }
 
     'logs' {

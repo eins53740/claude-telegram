@@ -55,6 +55,13 @@ restarts in ~2 s; (2) tab/window closed or reboot → monitor auto-heals within
 > Because auto-heal is on, a bot you stop deliberately returns within ≤5 min.
 > To keep one down: disable `ClaudeTgFleetMonitor` or remove it from `channels.json`.
 
+## Who killed my bot?
+
+`restart` (and the monitor's auto-heal) kill only the claude session when its supervisor is alive; the tab respawns it
+in ~2 s (`\Channels.ps1 stop -Name <bot> -SessionOnly` does the same by hand). Every kill is appended, with its caller, to
+`~/.claude/channels/<bot>/logs/stop-audit.log`, and `stop` refuses to kill a process that is running the command, so a bot
+cannot restart itself. A tab showing `process exited with code 4294967295` means an external kill: read that log first.
+
 ## Access policy
 
 Default `pairing` captures unknown numeric IDs; switch to `allowlist` once your
