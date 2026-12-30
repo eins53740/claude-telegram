@@ -87,6 +87,11 @@ if (Test-Path $envFile) {
         if ($eq -lt 1) { return }
         $key = $line.Substring(0, $eq).Trim()
         $val = $line.Substring($eq + 1).Trim().Trim('"').Trim("'")
+        if ($val -eq ('${' + $key + '}')) {
+            # The value lives in Bitwarden (see .scripts\env_secrets.py).
+            . (Join-Path $PSScriptRoot '..\..\..\.scripts\env_secret.ps1')
+            $val = Get-EnvSecret $envFile $key
+        }
         Set-Item -Path "Env:$key" -Value $val
     }
 }
