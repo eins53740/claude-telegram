@@ -13,7 +13,13 @@ from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import Application, MessageHandler, CommandHandler, filters
 
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+if os.path.exists(ENV_FILE) and "=${" in open(ENV_FILE, encoding="utf-8").read():  # the values live in Bitwarden
+    sys.path.append(os.path.join(os.path.dirname(ENV_FILE), "..", "..", "..", ".scripts"))
+    from env_secrets import load
+
+    os.environ.update({k: v for k, v in load(ENV_FILE).items() if k not in os.environ})
+load_dotenv(ENV_FILE)
 
 # ─── LOGGING ────────────────────────────────────────────────────
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s — %(message)s"

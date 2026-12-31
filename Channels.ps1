@@ -67,7 +67,13 @@ function Get-Token([object]$bot) {
     if (-not (Test-Path $envFile)) { return $null }
     foreach ($line in Get-Content $envFile) {
         if ($line -match '^\s*TELEGRAM_BOT_TOKEN\s*=\s*(.+?)\s*$') {
-            return $Matches[1].Trim().Trim('"').Trim("'")
+            $value = $Matches[1].Trim().Trim('"').Trim("'")
+            if ($value -eq '${TELEGRAM_BOT_TOKEN}') {
+                # The value lives in Bitwarden (see .scripts\env_secrets.py).
+                . (Join-Path $PSScriptRoot '..\..\..\.scripts\env_secret.ps1')
+                $value = Get-EnvSecret $envFile 'TELEGRAM_BOT_TOKEN'
+            }
+            return $value
         }
     }
     return $null
